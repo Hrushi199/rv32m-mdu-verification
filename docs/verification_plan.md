@@ -108,6 +108,12 @@ Sampled once per observed transaction, from values seen on the pins (via the mon
 Helper coverpoints that only feed the crosses have `option.weight = 0`, so they do not
 count toward a covergroup's total.
 
+**Merged coverage.** Each clean run writes its own coverage database (`xsim -cov_db_dir
+cov -cov_db_name t<T>_s<S>`); `regress.py` merges them with `xcrg` and reports one
+regression-wide score. Result: 100% (86 of 86 bins). A sanity check of the merge:
+merging only the uniform test's databases reproduces its own 61.5% stimulus coverage, and
+leaving out T6 and T7 drops protocol coverage to 20%.
+
 **Per-test goals** (`mdu_coverage::check_goals`): each test names the items it must close.
 A test prints `TEST PASSED` only if there are no mismatches, every generated transaction
 was checked, and every goal is at 100%.

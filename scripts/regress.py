@@ -23,7 +23,8 @@ Verdict (exit code 0 only if both hold):
     - every planted bug is caught by at least one test on every seed
 
 Outputs:
-    results/regression_report.md   matrix, assertions, coverage, triage, verdict
+    results/regression_report.md   matrix, assertions, coverage (per test and
+                                   merged with xcrg), triage, verdict
     results/regression_runs.csv    one row per run
     sim/regress/b<B>_t<T>/         work directories and logs
 
@@ -117,6 +118,9 @@ def find_tools(vivado_bin):
             sys.exit(f"error: '{name}' not found on PATH. Add Vivado's bin directory "
                      f"to PATH or pass --vivado-bin.")
         tools[name] = path
+    # xcrg (coverage report generator) is optional: without it the merged
+    # coverage section is skipped
+    tools["xcrg"] = shutil.which("xcrg")
     return tools
 
 
@@ -242,8 +246,12 @@ def run_job(tools, bug, test, seeds, num_txn):
 
     for s in seeds:
         logfile = workdir / f"seed{s}.log"
-        code, out = run_tool([tools["xsim"], "snap", "-R", "-sv_seed", str(s),
-                              "-log", logfile.name], workdir, timeout=900)
+        cmd = [tools["xsim"], "snap", "-R", "-sv_seed", str(s), "-log", logfile.name]
+        if bug == 0:
+            # one functional-coverage database per clean run, merged later by xcrg
+            # (a relative directory: absolute Windows paths were silently ignored)
+            cmd += ["-cov_db_dir", "cov", "-cov_db_name", f"t{test}_s{s}"]
+        code, out = run_tool(cmd, workdir, timeout=900)
         text = logfile.read_text(errors="replace") if logfile.exists() else out
         r = parse_log(text)
         r.update({"bug": bug, "test": test, "seed": s, "log": str(logfile)})
@@ -257,7 +265,45 @@ def run_job(tools, bug, test, seeds, num_txn):
 # ----------------------------------------------------------------------------
 # Report
 # ----------------------------------------------------------------------------
-def build_report(results, bugs, tests, seeds, num_txn, elapsed):
+def merge_coverage(tools, tests, seeds):
+    """Merge the clean runs' coverage databases with xcrg. Returns a dict with
+    the overall score, per-covergroup scores and per-item bins, or None."""
+    if not tools.get("xcrg"):
+        return None
+    mdir = ROOT / "sim" / "regress" / "merged_cov"
+    shutil.rmtree(mdir, ignore_errors=True)
+    (mdir / "xsim.covdb").mkdir(parents=True)
+    n = 0
+    for t in tests:
+        for s in seeds:
+            src = ROOT / "sim" / "regress" / f"b0_t{t}" / "cov" / "xsim.covdb" / f"t{t}_s{s}"
+            if src.is_dir():
+                shutil.copytree(src, mdir / "xsim.covdb" / src.name)
+                n += 1
+    if n == 0:
+        return None
+    code, out = run_tool([tools["xcrg"], "-dir", "xsim.covdb", "-report_format", "text",
+                          "-report_dir", "report", "-nolog"], mdir, timeout=300)
+    rpt = mdir / "report" / "xcrg_func_cov_report.txt"
+    if code != 0 or not rpt.exists():
+        return {"error": out[-500:], "databases": n}
+    text = rpt.read_text(errors="replace")
+    m = re.search(r"Coverage Score\s*:,\s*([\d.]+)", text)
+    groups = {}
+    for name, score in re.findall(r"::(cg_\w+),\s*([\d.]+)", text):
+        groups.setdefault(name, float(score))
+    items = {}
+    # name, tag, expected, uncovered, covered, percent, goal, weight
+    for name, exp, unc, cov, pct, weight in re.findall(
+            r"^\s+(c[px]_\w+)\s*,[^,]*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*,\s*[\d.]+\s*,\s*(\d+)",
+            text, re.M):
+        items.setdefault(name, {"bins": int(exp), "covered": int(cov),
+                                "pct": float(pct), "weight": int(weight)})
+    return {"score": float(m.group(1)) if m else None, "groups": groups,
+            "items": items, "databases": n, "report": rel(rpt)}
+
+
+def build_report(results, bugs, tests, seeds, num_txn, elapsed, merged=None):
     by = {}
     for r in results:
         by.setdefault((r["bug"], r["test"]), []).append(r)
@@ -335,6 +381,24 @@ def build_report(results, bugs, tests, seeds, num_txn, elapsed):
         name = "clean" if b == 0 else f"B{b} {BUGS[b]}"
         lines.append(f"| {name} | {total} | {', '.join(names) if names else '-'} |")
     lines.append("")
+
+    # ---- merged coverage (xcrg)
+    if merged:
+        lines += ["## Merged functional coverage (clean design, all tests and seeds)", ""]
+        if "error" in merged:
+            lines += [f"xcrg failed on {merged['databases']} databases:", "", "```",
+                      merged["error"], "```", ""]
+        else:
+            lines += [f"xcrg merged {merged['databases']} coverage databases (one per clean "
+                      f"run). **Overall score: {merged['score']:.1f}%** ("
+                      + ", ".join(f"{g} {v:.1f}%" for g, v in merged["groups"].items())
+                      + "). Helper coverpoints with weight 0 are left out.", "",
+                      "| Item | Bins | Covered | Percent |", "|---|---|---|---|"]
+            for name, it in merged["items"].items():
+                if it["weight"] == 0:
+                    continue
+                lines.append(f"| {name} | {it['bins']} | {it['covered']} | {it['pct']:.0f}% |")
+            lines += ["", f"Full xcrg text report: `{merged['report']}` (not committed).", ""]
 
     # ---- functional coverage (clean design only)
     if 0 in bugs:
@@ -469,10 +533,11 @@ def main():
                    for b, t in jobs]
         for fut in concurrent.futures.as_completed(futures):
             results.extend(fut.result())
+    merged = merge_coverage(tools, sorted(args.tests), args.seeds) if 0 in args.bugs else None
     elapsed = time.time() - start
 
     report, problems = build_report(results, sorted(args.bugs), sorted(args.tests),
-                                    args.seeds, args.num_txn, elapsed)
+                                    args.seeds, args.num_txn, elapsed, merged)
     report_path = Path(args.report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report, encoding="utf-8")

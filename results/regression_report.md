@@ -1,8 +1,8 @@
-# Regression report (2026-12-17 18:26)
+# Regression report (2026-12-17 18:42)
 
 - Builds: 10 (clean, BUG_1, BUG_2, BUG_3, BUG_4, BUG_5, BUG_6, BUG_7, BUG_8, BUG_9)
 - Tests: 8, seeds: 1 2 3, transactions per random test: 1000
-- Simulations run: 240, wall time: 4.8 min
+- Simulations run: 240, wall time: 4.5 min
 
 ## Detection matrix
 
@@ -41,6 +41,27 @@ Which handshake assertions (tb/mdu_sva.sv) fired for each build, over all tests 
 | B7 start while busy restarts | 2801 | a_done_has_cause, a_norm_latency |
 | B8 DIVU by zero skips fast path | 860 | a_done_has_cause, a_fast_latency |
 | B9 reset does not clear FSM state | 1397 | a_done_has_cause |
+
+## Merged functional coverage (clean design, all tests and seeds)
+
+xcrg merged 24 coverage databases (one per clean run). **Overall score: 100.0%** (cg_stim 100.0%, cg_proto 100.0%). Helper coverpoints with weight 0 are left out.
+
+| Item | Bins | Covered | Percent |
+|---|---|---|---|
+| cp_op | 8 | 8 | 100% |
+| cp_rs1 | 7 | 7 | 100% |
+| cp_rs2 | 7 | 7 | 100% |
+| cp_special | 3 | 3 | 100% |
+| cx_mul_signs | 16 | 16 | 100% |
+| cx_div_signs | 16 | 16 | 100% |
+| cx_div_special | 10 | 10 | 100% |
+| cp_b2b | 1 | 1 | 100% |
+| cp_busy_start | 1 | 1 | 100% |
+| cp_reset | 1 | 1 | 100% |
+| cx_op_busy_start | 8 | 8 | 100% |
+| cx_op_reset | 8 | 8 | 100% |
+
+Full xcrg text report: `sim/regress/merged_cov/report/xcrg_func_cov_report.txt` (not committed).
 
 ## Functional coverage (clean design)
 

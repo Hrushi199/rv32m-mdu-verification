@@ -6,7 +6,8 @@ handshake assertions in Vivado xsim, plus a Python regression and triage flow.
 
 To check that the testbench actually finds bugs, nine bugs were planted in the RTL.
 **All nine are caught on every seed. A uniform-random test with the same number of
-transactions misses six of them and reaches only 62% of the stimulus coverage.** One of
+transactions misses six of them and reaches only 62% of the stimulus coverage, while
+the merged coverage of the whole regression is 100% (86 of 86 bins).** One of
 the bugs produces the right value at the wrong time, and only the testbench's latency
 check sees it.
 
@@ -121,7 +122,14 @@ The clean design has zero assertion failures in all 240 runs. The other three as
 (`a_done_pulse`, `a_busy_done_excl`, `a_reset_idle`) were shown to fire on throwaway RTL
 mutants, so every assertion is known to be able to fail.
 
-### Functional coverage (clean design, lowest over the three seeds)
+### Functional coverage
+
+**Merged over the whole regression: 100% (86 of 86 bins).** Vivado's `xcrg` merges the
+24 clean runs' coverage databases (8 tests × 3 seeds) into one: every operation, operand
+class, special case, sign combination, back-to-back start, start while busy and reset
+mid-operation was exercised by at least one test.
+
+Per test (clean design, lowest over the three seeds):
 
 | Test | Stimulus coverage (`cg_stim`) | Operand classes rs1 / rs2 | Special cases | Divide × special |
 |---|---|---|---|---|
@@ -192,7 +200,8 @@ python scripts/regress.py --bugs 0 --seeds 1 2 3 4 5     # clean design only
 ```
 
 `regress.py` compiles each (bug, test) build once, runs every seed, parses the logs,
-collects the coverage and assertion failures, groups failures into signatures (for example "correct result,
+collects the coverage and assertion failures, merges the clean runs' coverage databases
+with `xcrg`, groups failures into signatures (for example "correct result,
 done late"), writes [`results/regression_report.md`](results/regression_report.md), and
 exits non-zero if the clean design fails or any bug escapes.
 
