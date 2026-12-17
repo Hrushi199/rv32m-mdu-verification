@@ -1,0 +1,12 @@
+# Simulator work directories and outputs
+sim/
+xsim.dir/
+.Xil/
+*.jou
+*.pb
+*.wdb
+*.log
+webtalk*
+# regress.py per-run table (logs are not committed, so its log paths would dangle)
+results/regression_runs.csv
+__pycache__/
