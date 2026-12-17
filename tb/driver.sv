@@ -9,9 +9,11 @@
 //     1. wait idle_cycles clock edges
 //     2. drive start=1 with op/rs1/rs2
 //     3. one edge later (the accepting edge) drop start
-//     4. watch every edge until done is seen; if this transaction asks for
-//        error injection, pulse start with junk inputs at edge 'inject_at'
-//        (only if the DUT is busy, so a fast-path op is never re-started)
+//     4. watch every edge until done is seen; at edge 'inject_at', if the
+//        DUT is still busy (a fast-path op never is):
+//          - error injection: pulse start with junk inputs, or
+//          - reset mid-operation: assert rst for one cycle, then leave the
+//            DUT idle for QUIET_CYCLES edges (no done may appear)
 //     5. tell the generator (drvnext)
 // ============================================================================
 class driver;
@@ -21,8 +23,11 @@ class driver;
   event              drvnext;  // to generator
   bit                verbose = 0;
   int                num_injected = 0;
+  int                num_resets   = 0;
 
   localparam int TIMEOUT_CYCLES = 100;   // same limit as the monitor
+  localparam int QUIET_CYCLES   = 40;    // same window as the monitor; > 34, so a
+                                         // DUT that ignored the reset would pulse done
 
   function new(mailbox #(mdu_txn) mbx);
     this.mbx = mbx;
@@ -77,6 +82,14 @@ class driver;
           vif.rs1   <= tr.junk_rs1;
           vif.rs2   <= tr.junk_rs2;
           num_injected++;
+        end
+        if (tr.reset_mid_op && edge_cnt == tr.inject_at && vif.busy === 1'b1) begin
+          vif.rst <= 1'b1;             // the DUT samples it at the next edge
+          @(posedge vif.clk);
+          vif.rst <= 1'b0;
+          repeat (QUIET_CYCLES) @(posedge vif.clk);
+          num_resets++;
+          break;                       // this operation will never finish
         end
       end
 

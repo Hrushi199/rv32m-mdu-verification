@@ -5,12 +5,13 @@ regress.py - parallel regression and failure triage for the RV32M MDU testbench
 
 For every (build, test) pair it compiles once, then runs each seed from the same
 snapshot. A "build" is the clean design (bug 0) or the design with one planted
-bug (BUG_1 .. BUG_8) switched on. Jobs run in parallel, each in its own work
+bug (BUG_1 .. BUG_9) switched on. Jobs run in parallel, each in its own work
 directory, so compiles never collide.
 
 Every run's log is parsed and classified:
-    PASS          no mismatches, every transaction checked, every target hit
-    FAIL          mismatches, missed scenario targets, or a timeout
+    PASS          no mismatches, no assertion failures, every transaction checked,
+                  every coverage goal met
+    FAIL          mismatches, assertion failures, missed coverage goals, or a timeout
     ERROR         compile/elaboration failure or no verdict in the log
 Failing runs are then triaged: each printed mismatch is reduced to a failure
 kind such as "correct result, done late" or "wrong result, correct latency",
@@ -22,7 +23,7 @@ Verdict (exit code 0 only if both hold):
     - every planted bug is caught by at least one test on every seed
 
 Outputs:
-    results/regression_report.md   matrix, triage, verdict
+    results/regression_report.md   matrix, assertions, coverage, triage, verdict
     results/regression_runs.csv    one row per run
     sim/regress/b<B>_t<T>/         work directories and logs
 
@@ -56,6 +57,7 @@ TESTS = {
     4: "mul_sign",
     5: "back_to_back",
     6: "start_while_busy",
+    7: "reset_mid_op",
 }
 
 BUGS = {
@@ -68,12 +70,31 @@ BUGS = {
     6: "MULHU reads operands as signed",
     7: "start while busy restarts",
     8: "DIVU by zero skips fast path",
+    9: "reset does not clear FSM state",
 }
 
 MISMATCH_RE = re.compile(
     r"\[SCB\] MISMATCH #\d+ at \d+: (\w+)\s+rs1=(\w+) rs2=(\w+) -> "
     r"result=(\w+) \(exp (\w+)\) latency=(-?\d+) \(exp (\d+)\)"
 )
+# Coverage goals per test: must match mdu_coverage::check_goals() in tb/coverage.sv.
+# Only used to mark the goals in the report; the pass/fail decision is the testbench's.
+GOALS = {
+    0: ("cp_op", "cp_special", "cx_div_special"),
+    1: ("cp_op", "cx_mul_signs", "cx_div_signs"),
+    2: ("cp_op", "cp_rs1", "cp_rs2", "cp_special", "cx_mul_signs", "cx_div_signs", "cp_b2b"),
+    3: ("cx_div_special", "cx_div_signs"),
+    4: ("cp_rs1", "cp_rs2", "cx_mul_signs"),
+    5: ("cp_op", "cp_b2b"),
+    6: ("cx_op_busy_start",),
+    7: ("cx_op_reset",),
+}
+
+RESET_MISMATCH_RE = re.compile(
+    r"\[SCB\] MISMATCH #\d+ at \d+: (\w+)\s+rs1=\w+ rs2=\w+ -> reset mid-operation"
+)
+SVA_FAIL_RE = re.compile(r"\[SVA\] FAIL (\w+)")
+COV_RE = re.compile(r"^\s+(c[px]_\w+)\s+([\d.]+)%", re.M)
 
 print_lock = threading.Lock()
 
@@ -138,7 +159,12 @@ def parse_log(text):
         "status": "ERROR",
         "checked": None,
         "mismatches": None,
-        "targets_missed": len(re.findall(r"TARGET MISSED", text)),
+        "goals_missed": len(re.findall(r"COVERAGE GOAL MISSED", text)),
+        "sva_fails": None,
+        "sva_names": sorted(set(SVA_FAIL_RE.findall(text))),
+        "stim_cov": None,
+        "proto_cov": None,
+        "coverage": {},
         "timeout": "TIMEOUT" in text,
         "signatures": [],
     }
@@ -148,6 +174,16 @@ def parse_log(text):
     m = re.search(r"mismatches\s+: (\d+)", text)
     if m:
         r["mismatches"] = int(m.group(1))
+    m = re.search(r"assertion failures\s+: (\d+)", text)
+    if m:
+        r["sva_fails"] = int(m.group(1))
+    m = re.search(r"stimulus coverage\s+\(cg_stim\)\s+:\s+([\d.]+)%", text)
+    if m:
+        r["stim_cov"] = float(m.group(1))
+    m = re.search(r"protocol coverage\s+\(cg_proto\)\s+:\s+([\d.]+)%", text)
+    if m:
+        r["proto_cov"] = float(m.group(1))
+    r["coverage"] = {name: float(v) for name, v in COV_RE.findall(text)}
     if "TEST PASSED" in text:
         r["status"] = "PASS"
     elif "TEST FAILED" in text:
@@ -155,10 +191,14 @@ def parse_log(text):
 
     for op, _rs1, _rs2, res, exp_res, lat, exp_lat in MISMATCH_RE.findall(text):
         r["signatures"].append(signature(op, res, exp_res, int(lat), int(exp_lat)))
+    for name in SVA_FAIL_RE.findall(text):
+        r["signatures"].append((f"assertion {name} failed", None, None, None))
+    for op in RESET_MISMATCH_RE.findall(text):
+        r["signatures"].append(("busy/done after a mid-operation reset", op, None, None))
     if r["timeout"]:
         r["signatures"].append(("simulation timeout", None, None, None))
-    for t in re.findall(r"TARGET MISSED: (.*?) was never exercised", text):
-        r["signatures"].append((f"target missed: {t}", None, None, None))
+    for t in re.findall(r"COVERAGE GOAL MISSED: (\S+)", text):
+        r["signatures"].append((f"coverage goal missed: {t}", None, None, None))
     return r
 
 
@@ -192,8 +232,10 @@ def run_job(tools, bug, test, seeds, num_txn):
         log(f"  bug {bug} test {test}: COMPILE ERROR (see {rel(workdir / 'compile.log')})")
         for s in seeds:
             results.append({"bug": bug, "test": test, "seed": s, "status": "ERROR",
-                            "checked": None, "mismatches": None, "targets_missed": 0,
-                            "timeout": False,
+                            "checked": None, "mismatches": None, "goals_missed": 0,
+                            "timeout": False, "stim_cov": None, "proto_cov": None,
+                            "sva_fails": None, "sva_names": [],
+                            "coverage": {},
                             "signatures": [("compile error", None, None, None)],
                             "log": str(workdir / "compile.log")})
         return results
@@ -280,6 +322,49 @@ def build_report(results, bugs, tests, seeds, num_txn, elapsed):
                   "planted bug is caught by at least one test on every seed."]
     lines.append("")
 
+    # ---- assertions
+    lines += ["## Assertions", "",
+              "Which handshake assertions (tb/mdu_sva.sv) fired for each build, over all "
+              "tests and seeds, and the total number of assertion failures. The assertions "
+              "check timing and protocol; the scoreboard checks values.", "",
+              "| Build | Assertion failures | Assertions that fired |", "|---|---|---|"]
+    for b in bugs:
+        runs = [r for t in tests for r in by.get((b, t), [])]
+        total = sum(r["sva_fails"] or 0 for r in runs)
+        names = sorted({n for r in runs for n in r["sva_names"]})
+        name = "clean" if b == 0 else f"B{b} {BUGS[b]}"
+        lines.append(f"| {name} | {total} | {', '.join(names) if names else '-'} |")
+    lines.append("")
+
+    # ---- functional coverage (clean design only)
+    if 0 in bugs:
+        lines += ["## Functional coverage (clean design)", "",
+                  "Lowest value over the seeds, in percent. Each test must close its own "
+                  "goals (marked **bold**); other cells show what the test reaches "
+                  "without aiming for it.", ""]
+        items = []
+        for t in tests:
+            for r in by.get((0, t), []):
+                for name in r["coverage"]:
+                    if name not in items:
+                        items.append(name)
+        lines += ["| Test | cg_stim | cg_proto | " + " | ".join(items) + " |",
+                  "|---|---|---|" + "---|" * len(items)]
+        for t in tests:
+            runs = [r for r in by.get((0, t), []) if r["stim_cov"] is not None]
+            if not runs:
+                continue
+            def low(key):
+                return min(r[key] for r in runs)
+            cells = []
+            for name in items:
+                vals = [r["coverage"].get(name) for r in runs if name in r["coverage"]]
+                v = f"{min(vals):.0f}" if vals else ""
+                cells.append(f"**{v}**" if name in GOALS.get(t, ()) else v)
+            lines.append(f"| T{t} {TESTS[t]} | {low('stim_cov'):.1f} | {low('proto_cov'):.1f} | "
+                         + " | ".join(cells) + " |")
+        lines.append("")
+
     # ---- uniform vs targeted
     if 1 in tests and len(bugs) > 1:
         missed = [b for b in bugs if b != 0 and
@@ -321,7 +406,8 @@ def build_report(results, bugs, tests, seeds, num_txn, elapsed):
                 lo, hi = min(g["lat"]), max(g["lat"])
                 seen = f"{lo}" if lo == hi else f"{lo}..{hi}"
                 detail.append(f"latency {seen} (expected {', '.join(map(str, sorted(g['exp'])))})")
-            lines.append(f"- {kind}: {g['n']} mismatches" + (f"; {'; '.join(detail)}" if detail else ""))
+            unit = "times" if kind.startswith(("assertion", "coverage", "simulation", "compile")) else "mismatches"
+            lines.append(f"- {kind}: {g['n']} {unit}" + (f"; {'; '.join(detail)}" if detail else ""))
         lines.append("")
 
     return "\n".join(lines) + "\n", problems
@@ -331,11 +417,12 @@ def write_csv(results, path):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["bug", "bug_name", "test", "test_name", "seed", "status",
-                    "checked", "mismatches", "targets_missed", "timeout",
-                    "first_signature", "log"])
+                    "checked", "mismatches", "sva_fails", "goals_missed", "stim_cov", "proto_cov",
+                    "timeout", "first_signature", "log"])
         for r in sorted(results, key=lambda r: (r["bug"], r["test"], r["seed"])):
             w.writerow([r["bug"], BUGS[r["bug"]], r["test"], TESTS[r["test"]], r["seed"],
-                        r["status"], r["checked"], r["mismatches"], r["targets_missed"],
+                        r["status"], r["checked"], r["mismatches"], r["sva_fails"], r["goals_missed"],
+                        r["stim_cov"], r["proto_cov"],
                         r["timeout"], sig_text(r["signatures"][0]) if r["signatures"] else "",
                         rel(r["log"])])
 
@@ -353,9 +440,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bugs", type=int, nargs="+", default=list(BUGS),
-                    help="builds to run: 0 = clean, 1..8 = planted bug (default: all)")
+                    help="builds to run: 0 = clean, 1..9 = planted bug (default: all)")
     ap.add_argument("--tests", type=int, nargs="+", default=list(TESTS),
-                    help="tests to run, 0..6 (default: all)")
+                    help="tests to run, 0..7 (default: all)")
     ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
     ap.add_argument("--num-txn", type=int, default=1000,
                     help="transactions per random test (default 1000)")

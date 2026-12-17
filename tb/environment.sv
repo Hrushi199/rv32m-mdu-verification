@@ -57,8 +57,9 @@ class environment;
   task post_test();
     wait (gen.done.triggered);
     wait (scb.num_checked == gen.count);    // last result has been checked
-    $display("[ENV] start pulses injected by driver: %0d", drv.num_injected);
-    scb.report(gen.count, test_id);
+    $display("[ENV] start pulses injected by driver: %0d, mid-operation resets: %0d",
+             drv.num_injected, drv.num_resets);
+    scb.report(gen.count, test_id, vif.sva_fails);
     $finish;
   endtask
 

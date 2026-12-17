@@ -2,7 +2,7 @@
 // stim_dist_check : randomizes one test's transaction class 10,000 times
 // (no DUT) and prints what the solver actually produced, so the constraint
 // weights can be compared with what was intended.
-//   run: scripts\run_xsim.ps1 -Tb dist -Test <0..6>
+//   run: scripts\run_xsim.ps1 -Tb dist -Test <0..7>
 //
 // The base-class handle 't' points at the test's derived class, exactly as in
 // tb_top, so the numbers describe the real stimulus of that test.
@@ -23,7 +23,7 @@ module stim_dist_check;
   int rs1_cat [7];
   int rs2_cat [7];
   int op_cnt  [8];
-  int idle0, injects, inject_min = 99, inject_max = 0;
+  int idle0, injects, resets, inject_min = 99, inject_max = 0;
   int div_zero, overflow, mulhsu_trap;
 
   mdu_txn      t;
@@ -33,6 +33,7 @@ module stim_dist_check;
   mul_txn      t_mul;
   b2b_txn      t_b2b;
   busy_err_txn t_err;
+  reset_txn    t_rst;
 
   function automatic int category(bit [31:0] v);
     if      (v == 32'h0000_0000) return 0;
@@ -57,6 +58,7 @@ module stim_dist_check;
       4: begin t_mul = new(); t = t_mul; end
       5: begin t_b2b = new(); t = t_b2b; end
       6: begin t_err = new(); t = t_err; end
+      7: begin t_rst = new(); t = t_rst; end
       default: $fatal(1, "unknown TEST");
     endcase
 
@@ -66,8 +68,9 @@ module stim_dist_check;
       rs2_cat[category(t.rs2)]++;
       op_cnt[t.op]++;
       if (t.idle_cycles == 0) idle0++;
-      if (t.inject_busy_start) begin
-        injects++;
+      if (t.inject_busy_start) injects++;
+      if (t.reset_mid_op)      resets++;
+      if (t.inject_busy_start || t.reset_mid_op) begin   // both use inject_at
         if (t.inject_at < inject_min) inject_min = t.inject_at;
         if (t.inject_at > inject_max) inject_max = t.inject_at;
       end
@@ -88,7 +91,9 @@ module stim_dist_check;
     $display("ops           %0d %0d %0d %0d %0d %0d %0d %0d", op_cnt[0], op_cnt[1], op_cnt[2],
              op_cnt[3], op_cnt[4], op_cnt[5], op_cnt[6], op_cnt[7]);
     $display("idle == 0     %6.1f", pct(idle0));
-    $display("inject        %6.1f  (inject_at %0d..%0d)", pct(injects), inject_min, inject_max);
+    $display("inject        %6.1f", pct(injects));
+    $display("reset mid-op  %6.1f", pct(resets));
+    $display("inject_at     %0d..%0d", inject_min, inject_max);
     $display("div-by-zero   %6.1f", pct(div_zero));
     $display("overflow      %6.1f", pct(overflow));
     $display("MULHSU trap   %6.1f", pct(mulhsu_trap));

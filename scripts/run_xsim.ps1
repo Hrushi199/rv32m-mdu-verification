@@ -3,8 +3,9 @@
 #   -Tb       class    : class-based testbench (tb_top)              [default]
 #             directed : Milestone 1 directed sanity test (mdu_directed_tb)
 #             dist     : stimulus distribution check, no DUT (stim_dist_check)
-#   -Test     0..6 (class and dist only): 0 directed, 1 uniform, 2 corner,
-#             3 div_special, 4 mul_sign, 5 back_to_back, 6 start_while_busy
+#   -Test     0..7 (class and dist only): 0 directed, 1 uniform, 2 corner,
+#             3 div_special, 4 mul_sign, 5 back_to_back, 6 start_while_busy,
+#             7 reset_mid_op
 #                                                                      [default 2]
 #   -Seed     random seed for constrained-random stimulus              [default 1]
 #   -Define   extra compile defines, e.g. -Define NUM_TXN=5000
@@ -18,7 +19,7 @@
 # xvlog/xelab/xsim must be on PATH (e.g. add C:\Xilinx\Vivado\2022.2\bin).
 param(
     [ValidateSet('class', 'directed', 'dist')] [string] $Tb = 'class',
-    [ValidateRange(0, 6)] [int] $Test = 2,
+    [ValidateRange(0, 7)] [int] $Test = 2,
     [int] $Seed = 1,
     [string[]] $Define = @()
 )

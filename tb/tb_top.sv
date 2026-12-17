@@ -1,7 +1,7 @@
 // ============================================================================
 // tb_top : top-level module for the class-based testbench
 //   - generates the clock
-//   - instantiates the interface and the DUT
+//   - instantiates the interface, the DUT and the assertion checker (mdu_sva)
 //   - picks the test: points the generator's base-class handle at the
 //     matching derived transaction object (polymorphism)
 //   - builds the environment and runs it
@@ -10,6 +10,7 @@
 //   Compile-time selection (see scripts/run_xsim.ps1):
 //     TEST    0 directed | 1 uniform | 2 corner (default) | 3 div_special
 //             4 mul_sign | 5 back_to_back | 6 start_while_busy
+//             7 reset_mid_op
 //     NUM_TXN number of transactions for the random tests (default 1000)
 // ============================================================================
 `timescale 1ns/1ps
@@ -20,8 +21,10 @@
 `include "generator.sv"
 `include "driver.sv"
 `include "monitor.sv"
+`include "coverage.sv"
 `include "scoreboard.sv"
 `include "environment.sv"
+`include "mdu_sva.sv"
 
 `ifndef TEST
   `define TEST 2
@@ -46,6 +49,19 @@ module tb_top;
     .result (vif.result)
   );
 
+  // handshake assertions on the same pins; failures are counted in the interface
+  mdu_sva sva (
+    .clk    (vif.clk),
+    .rst    (vif.rst),
+    .start  (vif.start),
+    .op     (vif.op),
+    .rs1    (vif.rs1),
+    .rs2    (vif.rs2),
+    .busy   (vif.busy),
+    .done   (vif.done),
+    .fails  (vif.sva_fails)
+  );
+
   // 100 MHz clock
   initial vif.clk = 1'b0;
   always #5 vif.clk = ~vif.clk;
@@ -58,9 +74,11 @@ module tb_top;
   mul_txn      t_mul;
   b2b_txn      t_b2b;
   busy_err_txn t_err;
+  reset_txn    t_rst;
 
-  string test_name [7] = '{"directed", "uniform", "corner", "div_special",
-                           "mul_sign", "back_to_back", "start_while_busy"};
+  string test_name [8] = '{"directed", "uniform", "corner", "div_special",
+                           "mul_sign", "back_to_back", "start_while_busy",
+                           "reset_mid_op"};
 
   initial begin
     env = new(vif);
@@ -75,6 +93,7 @@ module tb_top;
       4: begin t_mul = new(); env.gen.tr = t_mul; end
       5: begin t_b2b = new(); env.gen.tr = t_b2b; end
       6: begin t_err = new(); env.gen.tr = t_err; end
+      7: begin t_rst = new(); env.gen.tr = t_rst; end
       default: $fatal(1, "[TB] unknown TEST %0d", `TEST);
     endcase
 
@@ -82,7 +101,8 @@ module tb_top;
     env.run();
   end
 
-  // Watchdog: a working DUT needs ~40 cycles per transaction; a broken one can
+  // Watchdog: a working DUT needs ~40 cycles per transaction (~75 when reset
+  // mid-operation, including the 40-cycle quiet window); a broken one can
   // take up to the driver/monitor timeout (100 cycles). Allow 120 per transaction.
   initial begin
     #(`NUM_TXN * 120 * 10 + 10000);

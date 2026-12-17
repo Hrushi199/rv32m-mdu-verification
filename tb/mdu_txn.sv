@@ -8,12 +8,15 @@
 //     idle_cycles - gap before this operation starts (0 = back-to-back)
 //     inject_*    - error injection: pulse start (with junk inputs) while the
 //                   DUT is busy. Always OFF here; busy_err_txn turns it on.
+//     reset_mid_op- assert reset while the DUT is busy (at edge inject_at).
+//                   Always 0 here; reset_txn sets it for about half the ops.
 //
 //   Response fields (filled in by the monitor):
-//     result, latency, gap, busy_starts
+//     result, latency, gap, busy_starts, aborted, quiet_errs
 //
-//   Derived classes in mdu_txn_variants.sv override constraints BY NAME to
-//   build the other tests (inheritance + polymorphism).
+//   Derived classes in mdu_txn_variants.sv build the other tests by loading
+//   their own weight tables, adding constraints with NEW names, or extending
+//   post_randomize() (inheritance + polymorphism).
 // ============================================================================
 class mdu_txn;
 
@@ -28,11 +31,18 @@ class mdu_txn;
   rand  bit [31:0] junk_rs1;           // junk: its bit distribution does not matter
   rand  bit [31:0] junk_rs2;
 
+  // reset in the middle of an operation. NOT rand here: adding constraints to
+  // the base class risks the solver issues below, so reset_txn sets it in
+  // post_randomize() from a rand bit of its own.
+  bit              reset_mid_op;
+
   // response
   bit   [31:0]     result;
   int              latency;            // edges from accepting edge to done
   int              gap;                // edges from previous done to this accept
   int              busy_starts;        // start pulses seen while busy
+  bit              aborted;            // reset arrived before done
+  int              quiet_errs;         // after that reset: edges with busy or done high
 
   // --------------------------------------------------------------------------
   // Corner-weighted operands
@@ -134,6 +144,7 @@ class mdu_txn;
     copy.junk_op           = junk_op;
     copy.junk_rs1          = junk_rs1;
     copy.junk_rs2          = junk_rs2;
+    copy.reset_mid_op      = reset_mid_op;
     copy.rs1_kind          = rs1_kind;
     copy.rs2_kind          = rs2_kind;
     copy.rs1_low           = rs1_low;
@@ -146,6 +157,8 @@ class mdu_txn;
     copy.latency           = latency;
     copy.gap               = gap;
     copy.busy_starts       = busy_starts;
+    copy.aborted           = aborted;
+    copy.quiet_errs        = quiet_errs;
   endfunction
 
   function string op_name();
@@ -162,9 +175,9 @@ class mdu_txn;
   endfunction
 
   function void display(string tag);
-    $display("[%0s] %0s rs1=%h rs2=%h idle=%0d inject=%0d@%0d result=%h latency=%0d",
-             tag, op_name(), rs1, rs2, idle_cycles, inject_busy_start, inject_at,
-             result, latency);
+    $display("[%0s] %0s rs1=%h rs2=%h idle=%0d inject=%0d reset=%0d @%0d result=%h latency=%0d aborted=%0d",
+             tag, op_name(), rs1, rs2, idle_cycles, inject_busy_start, reset_mid_op, inject_at,
+             result, latency, aborted);
   endfunction
 
 endclass

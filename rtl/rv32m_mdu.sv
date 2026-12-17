@@ -29,7 +29,7 @@
 //                  remainder takes the sign of the dividend.
 //
 //   Planted bugs (for checking the testbench, Milestone 4)
-//     Compiling with `define BUG_1 .. BUG_8 switches ONE deliberate bug on.
+//     Compiling with `define BUG_1 .. BUG_9 switches ONE deliberate bug on.
 //     With none defined (the default) the design is correct.
 //       BUG_1  DIV/DIVU by zero returns 0
 //       BUG_2  REM/REMU by zero returns 0
@@ -39,6 +39,10 @@
 //       BUG_6  MULHU reads both operands as signed
 //       BUG_7  start while busy restarts the operation
 //       BUG_8  DIVU by zero skips the fast path (right value, wrong latency)
+//       BUG_9  reset does not clear the FSM state: a reset in the middle of
+//              an operation drops busy, but the FSM keeps running and later
+//              pulses done. Power-on still works, because the X state falls
+//              into the case statement's default branch and goes to IDLE.
 // ============================================================================
 `timescale 1ns/1ps
 
@@ -186,6 +190,9 @@ module rv32m_mdu (
   always_ff @(posedge clk) begin
     if (rst) begin
       state   <= S_IDLE;
+`ifdef BUG_9
+      state   <= state;    // PLANTED BUG 9: reset does not clear the FSM state
+`endif
       busy    <= 1'b0;
       done    <= 1'b0;
       result  <= 32'd0;

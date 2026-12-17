@@ -5,16 +5,17 @@
 //     shift-and-add / restoring-division algorithm, so one shared mistake
 //     cannot hide a bug.
 //   - Checks both the result and the latency (fast path 1, normal 34).
-//   - Keeps scenario counters (in place of covergroups). Each test names the
-//     counters it is meant to hit; a test only PASSES if every one of them is
-//     non-zero, so a test that silently stops reaching its target fails.
-//   - All counters come from values seen on the pins (via the monitor), never
-//     from the generator's intentions.
+//   - An operation cut off by a reset (aborted) has no result to check;
+//     instead the DUT must have stayed idle and silent afterwards.
+//   - Functional coverage lives in mdu_coverage (tb/coverage.sv); each test
+//     names the coverpoints it must close, and only PASSES if all reach 100%.
+//   - A test also fails if any handshake assertion (tb/mdu_sva.sv) failed.
 // ============================================================================
 class scoreboard;
 
   mailbox #(mdu_txn) mbx;      // from monitor
   bit                verbose = 0;
+  mdu_coverage       cov;
 
   localparam bit [31:0] INT_MIN  = 32'h8000_0000;
   localparam bit [31:0] NEG_ONE  = 32'hFFFF_FFFF;
@@ -24,20 +25,12 @@ class scoreboard;
 
   int num_checked = 0;
   int num_errors  = 0;
-
-  // scenario counters
-  int op_count [8];
-  int fast_count         = 0;   // fast-path operations
-  int div_zero_count     = 0;   // DIV/DIVU/REM/REMU with rs2 == 0
-  int overflow_count     = 0;   // DIV/REM with INT_MIN / -1
-  int mixed_sign_count   = 0;   // MULH/DIV/REM with operands of opposite sign
-  int int_min_count      = 0;   // an operand equal to INT_MIN
-  int mulhsu_trap_count  = 0;   // MULHSU with rs1 < 0 and rs2 top bit set
-  int back_to_back_count = 0;   // accepted the edge right after the previous done
-  int busy_start_count   = 0;   // start pulses seen while busy
+  int num_fast    = 0;         // completed on the fast path
+  int num_aborted = 0;         // cut off by a reset
 
   function new(mailbox #(mdu_txn) mbx);
     this.mbx = mbx;
+    cov      = new();
   endfunction
 
   // --------------------------------------------------------------------------
@@ -74,135 +67,61 @@ class scoreboard;
     return div_zero || overflow;
   endfunction
 
-  function void count_scenarios(mdu_txn tr, int exp_latency);
-    op_count[tr.op]++;
-    if (exp_latency == LAT_FAST) fast_count++;
-    if (tr.op[2] && tr.rs2 == 0) div_zero_count++;
-    if ((tr.op == 3'b100 || tr.op == 3'b110) && tr.rs1 == INT_MIN && tr.rs2 == NEG_ONE)
-      overflow_count++;
-    if ((tr.op == 3'b001 || tr.op == 3'b100 || tr.op == 3'b110) &&
-        tr.rs1 != 0 && tr.rs2 != 0 && tr.rs1[31] != tr.rs2[31])
-      mixed_sign_count++;
-    if (tr.rs1 == INT_MIN || tr.rs2 == INT_MIN) int_min_count++;
-    if (tr.op == 3'b010 && tr.rs1[31] && tr.rs2[31]) mulhsu_trap_count++;
-    if (tr.gap == 1) back_to_back_count++;
-    busy_start_count += tr.busy_starts;
-  endfunction
-
   task run();
     mdu_txn    tr;
     bit [31:0] exp_result;
     int        exp_latency;
     forever begin
       mbx.get(tr);
+      cov.sample(tr);
 
-      exp_result  = ref_model(tr.op, tr.rs1, tr.rs2);
-      exp_latency = is_fast_path(tr.op, tr.rs1, tr.rs2) ? LAT_FAST : LAT_NORM;
-
-      count_scenarios(tr, exp_latency);
-
-      if (tr.result !== exp_result || tr.latency != exp_latency) begin
-        num_errors++;
-        if (num_errors <= MAX_ERR_PRINT)
-          $display("[SCB] MISMATCH #%0d at %0t: %0s rs1=%h rs2=%h -> result=%h (exp %h) latency=%0d (exp %0d)",
-                   num_errors, $time, tr.op_name(), tr.rs1, tr.rs2,
-                   tr.result, exp_result, tr.latency, exp_latency);
+      if (tr.aborted) begin
+        // reset mid-operation: busy must drop and done must never come
+        num_aborted++;
+        if (tr.quiet_errs != 0) begin
+          num_errors++;
+          if (num_errors <= MAX_ERR_PRINT)
+            $display("[SCB] MISMATCH #%0d at %0t: %0s rs1=%h rs2=%h -> reset mid-operation, but busy/done high on %0d edges after it",
+                     num_errors, $time, tr.op_name(), tr.rs1, tr.rs2, tr.quiet_errs);
+        end
+        else if (verbose)
+          $display("[SCB] OK %0s reset mid-operation, DUT stayed idle", tr.op_name());
       end
-      else if (verbose)
-        $display("[SCB] OK %0s rs1=%h rs2=%h -> %h", tr.op_name(), tr.rs1, tr.rs2, tr.result);
+      else begin
+        exp_result  = ref_model(tr.op, tr.rs1, tr.rs2);
+        exp_latency = is_fast_path(tr.op, tr.rs1, tr.rs2) ? LAT_FAST : LAT_NORM;
+        if (exp_latency == LAT_FAST) num_fast++;
+
+        if (tr.result !== exp_result || tr.latency != exp_latency) begin
+          num_errors++;
+          if (num_errors <= MAX_ERR_PRINT)
+            $display("[SCB] MISMATCH #%0d at %0t: %0s rs1=%h rs2=%h -> result=%h (exp %h) latency=%0d (exp %0d)",
+                     num_errors, $time, tr.op_name(), tr.rs1, tr.rs2,
+                     tr.result, exp_result, tr.latency, exp_latency);
+        end
+        else if (verbose)
+          $display("[SCB] OK %0s rs1=%h rs2=%h -> %h", tr.op_name(), tr.rs1, tr.rs2, tr.result);
+      end
 
       num_checked++;
     end
   endtask
 
-  // --------------------------------------------------------------------------
-  // Scenario targets per test
-  // --------------------------------------------------------------------------
-  int targets_missed;
-
-  function void need(string name, int value);
-    if (value == 0) begin
-      targets_missed++;
-      $display(" TARGET MISSED: %0s was never exercised", name);
-    end
-  endfunction
-
-  function void need_ops(int first, int last);
-    for (int i = first; i <= last; i++)
-      need($sformatf("op %0d", i), op_count[i]);
-  endfunction
-
-  function void check_targets(int test_id);
-    targets_missed = 0;
-    case (test_id)
-      0: begin   // directed
-           need_ops(0, 7);
-           need("divide-by-zero", div_zero_count);
-           need("overflow", overflow_count);
-           need("mixed-sign", mixed_sign_count);
-           need("INT_MIN operand", int_min_count);
-           need("MULHSU sign trap", mulhsu_trap_count);
-         end
-      1: begin   // uniform
-           need_ops(0, 7);
-           need("mixed-sign", mixed_sign_count);
-         end
-      2: begin   // corner-weighted
-           need_ops(0, 7);
-           need("divide-by-zero", div_zero_count);
-           need("overflow", overflow_count);
-           need("mixed-sign", mixed_sign_count);
-           need("INT_MIN operand", int_min_count);
-           need("MULHSU sign trap", mulhsu_trap_count);
-           need("back-to-back", back_to_back_count);
-         end
-      3: begin   // divide special cases
-           need_ops(4, 7);
-           need("divide-by-zero", div_zero_count);
-           need("overflow", overflow_count);
-           need("mixed-sign", mixed_sign_count);
-         end
-      4: begin   // multiply signs
-           need_ops(0, 3);
-           need("INT_MIN operand", int_min_count);
-           need("MULHSU sign trap", mulhsu_trap_count);
-           need("mixed-sign", mixed_sign_count);
-         end
-      5: begin   // back-to-back
-           need_ops(0, 7);
-           need("back-to-back", back_to_back_count);
-         end
-      6: begin   // start while busy
-           need_ops(0, 7);
-           need("start while busy", busy_start_count);
-         end
-      default: begin
-           targets_missed++;
-           $display(" TARGET MISSED: unknown test id %0d", test_id);
-         end
-    endcase
-  endfunction
-
-  function void report(int expected_count, int test_id);
+  // sva_fails: assertion failures counted by mdu_sva (passed in by the environment)
+  function void report(int expected_count, int test_id, int sva_fails);
     $display("==================================================");
     $display(" SCOREBOARD REPORT");
     $display("--------------------------------------------------");
     $display(" transactions checked : %0d (expected %0d)", num_checked, expected_count);
     $display(" mismatches           : %0d", num_errors);
+    $display(" assertion failures   : %0d", sva_fails);
+    $display(" fast path %0d | aborted by reset %0d", num_fast, num_aborted);
     $display("--------------------------------------------------");
-    $display(" MUL %0d | MULH %0d | MULHSU %0d | MULHU %0d",
-             op_count[0], op_count[1], op_count[2], op_count[3]);
-    $display(" DIV %0d | DIVU %0d | REM %0d | REMU %0d",
-             op_count[4], op_count[5], op_count[6], op_count[7]);
-    $display(" fast path %0d | divide-by-zero %0d | overflow %0d",
-             fast_count, div_zero_count, overflow_count);
-    $display(" mixed-sign %0d | INT_MIN operand %0d | MULHSU sign trap %0d",
-             mixed_sign_count, int_min_count, mulhsu_trap_count);
-    $display(" back-to-back %0d | start while busy %0d",
-             back_to_back_count, busy_start_count);
+    cov.report();
     $display("--------------------------------------------------");
-    check_targets(test_id);
-    if (num_errors == 0 && num_checked == expected_count && targets_missed == 0)
+    cov.check_goals(test_id);
+    if (num_errors == 0 && sva_fails == 0 && num_checked == expected_count &&
+        cov.goals_missed == 0)
       $display(" TEST PASSED");
     else
       $display(" TEST FAILED");

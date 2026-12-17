@@ -48,7 +48,8 @@
 - **Latency** (clock edges from the accepting edge to the edge that sets `done`):
   34 for normal operations (1 accept + 32 iterations + 1 sign fix), 1 for the fast
   path. Because latency varies, the testbench waits on `done` instead of counting cycles.
-- **Protocol:** `start` while `busy` is ignored.
+- **Protocol:** `start` while `busy` is ignored. `rst` is synchronous and active-high; a reset
+  in the middle of an operation abandons it (`busy` drops, no `done` follows).
 
 ---
 
@@ -64,7 +65,7 @@
 | F6 | Latency: 1 cycle on the fast path, 34 otherwise | Monitor measures, scoreboard checks |
 | F7 | `start` while `busy` is ignored | Error-injection test |
 | F8 | Back-to-back operations (no idle cycles) | Idle gap weighted toward 0; T5 forces it |
-| F9 | Reset brings the DUT to idle | Reset at the start of every test |
+| F9 | Reset brings the DUT to idle, including in the middle of an operation | Reset at the start of every test; T7 resets mid-operation |
 
 ## 3. Tests
 
@@ -77,22 +78,50 @@
 | T4 `mul_sign` | `mul_txn` | Multiply ops only; weights favour negative / top-bit-set operands | F2 |
 | T5 `back_to_back` | `b2b_txn` | `post_randomize()` extended to force `idle_cycles = 0` | F8 |
 | T6 `start_while_busy` | `busy_err_txn` | `constraint_mode(0)` frees the injection bit; the driver pulses `start` with junk inputs mid-operation in about half the operations | F7 |
+| T7 `reset_mid_op` | `reset_txn` | A new rand bit, copied to `reset_mid_op` in `post_randomize()`; the driver asserts `rst` for one cycle mid-operation in about half the operations, then keeps the DUT idle for 40 cycles | F9 |
 
 Random tests run 1000 transactions by default (`NUM_TXN`).
 
-## 4. Scenario tracking (in place of covergroups)
+## 4. Functional coverage (`tb/coverage.sv`)
 
-The scoreboard counts, from the pins:
+Sampled once per observed transaction, from values seen on the pins (via the monitor).
 
-- transactions per operation;
-- fast-path and normal-latency results;
-- divide-by-zero, overflow, mixed-sign operands, `INT_MIN` operands;
-- MULHSU sign trap (negative `rs1`, `rs2` with its top bit set);
-- back-to-back starts and starts while busy.
+**`cg_stim`: what was computed**
 
-Each test names the counters it targets (`scoreboard::check_targets`). A test prints
-`TEST PASSED` only if there are no mismatches, every generated transaction was checked,
-and every targeted counter is non-zero.
+| Item | Bins |
+|---|---|
+| `cp_op` | one per operation (8) |
+| `cp_rs1`, `cp_rs2` | operand class: 0, 1, -1, `INT_MIN`, `INT_MAX`, other positive, other negative (7 each) |
+| `cp_special` | normal, divide by zero, signed overflow (3) |
+| `cx_mul_signs` | each multiply × sign pair of `{rs1[31], rs2[31]}` (16). MULHSU × neg/neg is the case where reading `rs2` as signed goes wrong |
+| `cx_div_signs` | each divide × sign pair (16) |
+| `cx_div_special` | each divide × normal / divide by zero / overflow, with `ignore_bins` for `DIVU`/`REMU` × overflow, which cannot happen (10) |
+
+**`cg_proto`: how it was driven**
+
+| Item | Bins |
+|---|---|
+| `cp_b2b` | an operation accepted on the edge right after the previous `done` |
+| `cx_op_busy_start` | each operation × a `start` pulse seen while busy (8) |
+| `cx_op_reset` | each operation × a reset in the middle of it (8) |
+
+Helper coverpoints that only feed the crosses have `option.weight = 0`, so they do not
+count toward a covergroup's total.
+
+**Per-test goals** (`mdu_coverage::check_goals`): each test names the items it must close.
+A test prints `TEST PASSED` only if there are no mismatches, every generated transaction
+was checked, and every goal is at 100%.
+
+| Test | Goals |
+|---|---|
+| T0 | `cp_op`, `cp_special`, `cx_div_special` |
+| T1 | `cp_op`, `cx_mul_signs`, `cx_div_signs` |
+| T2 | `cp_op`, `cp_rs1`, `cp_rs2`, `cp_special`, `cx_mul_signs`, `cx_div_signs`, `cp_b2b` |
+| T3 | `cx_div_special`, `cx_div_signs` |
+| T4 | `cp_rs1`, `cp_rs2`, `cx_mul_signs` |
+| T5 | `cp_op`, `cp_b2b` |
+| T6 | `cx_op_busy_start` |
+| T7 | `cx_op_reset` |
 
 ## 5. Testbench architecture
 
@@ -101,6 +130,7 @@ and every targeted counter is non-zero.
  ├── clock + reset
  ├── mdu_if  interface (DRV and MON modports)
  ├── rv32m_mdu DUT
+ ├── mdu_sva     assertion checker on the same pins
  └── environment (class)
       ├── generator ──mailbox──► driver ──► vif ──► DUT
       │      ▲  event drvnext   │
@@ -109,7 +139,7 @@ and every targeted counter is non-zero.
              │
            mailbox
              ▼
-          scoreboard (reference model + checks + scenario counters)
+          scoreboard (reference model + checks) ──► coverage (covergroups)
 ```
 
 | File | Responsibility |
@@ -118,9 +148,11 @@ and every targeted counter is non-zero.
 | `tb/mdu_txn.sv` | Base transaction: `randc op`, weighted operand kinds, error-injection fields, `post_randomize()`, deep `copy()` |
 | `tb/mdu_txn_variants.sv` | One derived class per test |
 | `tb/generator.sv` | Randomizes (checked with `assert`), sends copies through a mailbox, waits for `drvnext` |
-| `tb/driver.sv` | Reset, idle gap, `start` pulse, optional junk `start` while busy, waits for `done` (with timeout) |
-| `tb/monitor.sv` | Passive: records accepted requests (`start && !busy`), measures latency, captures `result` |
-| `tb/scoreboard.sv` | Reference model, result and latency checks, scenario counters, final report |
+| `tb/driver.sv` | Reset, idle gap, `start` pulse, optional junk `start` or reset while busy, waits for `done` (with timeout) |
+| `tb/monitor.sv` | Passive: records accepted requests (`start && !busy`), measures latency, captures `result`; after a mid-operation reset, checks the DUT stays idle |
+| `tb/scoreboard.sv` | Reference model, result and latency checks, final report |
+| `tb/coverage.sv` | Covergroups, crosses and per-test coverage goals |
+| `tb/mdu_sva.sv` | Concurrent assertions on the handshake (module next to the DUT in `tb_top`) |
 | `tb/environment.sv` | Builds and connects components; `pre_test` → `test` (`fork … join_any`) → `post_test` |
 | `tb/tb_top.sv` | Clock, interface, DUT, test selection, watchdog |
 | `tb/stim_dist_check.sv` | Randomizes 10,000 transactions without the DUT and prints the measured stimulus mix |
@@ -129,6 +161,32 @@ and every targeted counter is non-zero.
 Timing without clocking blocks: the driver writes the interface with non-blocking
 assignments right after a rising edge, so the DUT samples the new values at the next
 edge; the monitor reads at the rising edge, seeing the same values the DUT's flops sample.
+
+## 5a. Assertions (`tb/mdu_sva.sv`)
+
+Concurrent assertions check timing and protocol at every clock edge; the scoreboard
+checks values. `accept_fast` / `accept_norm` mean `start && !busy`, split by whether the
+operands are a divide-by-zero or signed-overflow case.
+
+| Assertion | Property | Rule |
+|---|---|---|
+| `a_done_pulse` | `done \|=> !done` | `done` is a one-cycle pulse |
+| `a_busy_done_excl` | `!(busy && done)` | never both high |
+| `a_fast_latency` | `accept_fast \|=> (done && !busy)` | special cases finish one edge later, `busy` never rises |
+| `a_norm_latency` | `accept_norm \|=> busy[*33] ##1 (done && !busy)` | `busy` for exactly 33 edges, `done` 34 edges after acceptance |
+| `a_reset_idle` | `rst \|=> (!busy && !done)` | one edge after reset the DUT is idle |
+| `a_done_has_cause` | `done \|-> $past(accept_fast,1) \|\| $past(accept_norm,34)` | every `done` belongs to an accepted operation |
+
+All except `a_reset_idle` use `disable iff (rst)`, so a reset in the middle of an
+operation (T7) abandons the check instead of failing it. A failure increments a counter
+that the scoreboard report includes in the verdict.
+
+Vivado 2022.2 xsim does not support `cover property` (it warns and ignores the
+statement), so the assertion triggers (fast and normal acceptances, start while busy,
+reset while busy) are counted with plain counters and printed at the end, to show that
+no assertion passes vacuously. Every assertion has been seen failing: B7, B8 and B9 fire
+the latency and `a_done_has_cause` checks, and three throwaway RTL mutants (`done` held
+high, `busy` and `done` high together, reset not clearing `busy`) fired the other three.
 
 ## 6. Stimulus design
 
@@ -204,6 +262,7 @@ the design is correct.
 | B6 | `MULHU` treats operands as signed | Triggered when either top bit is set |
 | B7 | `start` while `busy` restarts the operation | Needs error injection |
 | B8 | `DIVU` by zero skips the fast path | Correct value, wrong latency: only the latency check sees it |
+| B9 | Reset does not clear the FSM state | `busy` drops but the FSM keeps running and pulses `done` later; needs a reset mid-operation. Power-on still works, because the X state falls into the `case` default and goes to IDLE |
 
 Results: see the detection matrix in the [README](../README.md) and
 [`results/regression_report.md`](../results/regression_report.md).

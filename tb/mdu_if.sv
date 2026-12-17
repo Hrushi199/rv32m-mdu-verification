@@ -16,6 +16,8 @@ interface mdu_if;
   logic        done;
   logic [31:0] result;
 
+  int          sva_fails;   // assertion failures, driven by mdu_sva (tb_top)
+
   modport DRV (input  clk, busy, done, result,
                output rst, start, op, rs1, rs2);
 

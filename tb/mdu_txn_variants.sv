@@ -20,6 +20,7 @@
 //   T4 mul_txn       - multiply ops only, aimed at sign handling
 //   T5 b2b_txn       - every operation back-to-back (no idle cycles)
 //   T6 busy_err_txn  - start pulsed with junk inputs while the DUT is busy
+//   T7 reset_txn     - reset asserted in the middle of an operation
 // ============================================================================
 
 
@@ -200,6 +201,30 @@ class busy_err_txn extends mdu_txn;
   function new();
     super.new();
     c_inject_mode.constraint_mode(0);
+  endfunction
+
+endclass
+
+
+// ----------------------------------------------------------------------------
+// T7 : reset in the middle of an operation. do_reset is a new, unconstrained
+// rand bit (about 50%); post_randomize() copies it into the base field
+// reset_mid_op, which the driver reads through its base-class handle. The
+// driver asserts reset for one cycle at edge inject_at (1..30) while the DUT
+// is busy, then leaves the DUT alone for 40 cycles. The DUT must drop busy at
+// once and must not pulse done for the operation that was cut off.
+//
+// The flag is set in post_randomize() instead of with a new constraint in the
+// base class: measured with tb/stim_dist_check.sv, every other test's stimulus
+// mix is unchanged by this class.
+// ----------------------------------------------------------------------------
+class reset_txn extends mdu_txn;
+
+  rand bit do_reset;
+
+  function void post_randomize();
+    super.post_randomize();
+    reset_mid_op = do_reset;
   endfunction
 
 endclass

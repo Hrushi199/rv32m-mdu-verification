@@ -9,7 +9,10 @@
 //   - It also records:
 //       gap         - edges since the previous done (1 = back-to-back)
 //       busy_starts - start pulses seen while the DUT was busy
-//   - It sends the completed transaction to the scoreboard.
+//   - If rst is seen before done, the operation was cut off (aborted). The
+//     monitor then watches the next QUIET_CYCLES edges and counts every edge
+//     on which busy or done is high (quiet_errs); a correct DUT stays silent.
+//   - It sends the completed (or aborted) transaction to the scoreboard.
 // ============================================================================
 class monitor;
 
@@ -18,6 +21,7 @@ class monitor;
   bit                verbose = 0;
 
   localparam int TIMEOUT_CYCLES = 100;
+  localparam int QUIET_CYCLES   = 40;   // same window as the driver
 
   int edges_since_done = 1000; // large until the first operation finishes
 
@@ -40,18 +44,37 @@ class monitor;
         tr.rs2         = vif.rs2;
         tr.gap         = edges_since_done;
         tr.busy_starts = 0;
+        tr.aborted     = 0;
+        tr.quiet_errs  = 0;
 
         cycles = 0;
         do begin
           @(posedge vif.clk);
           cycles++;
+          if (vif.rst === 1'b1) begin
+            tr.aborted = 1;             // reset sampled at this edge
+            break;
+          end
           if (vif.start === 1'b1 && vif.busy === 1'b1)
             tr.busy_starts++;
         end while (vif.done !== 1'b1 && cycles < TIMEOUT_CYCLES);
 
-        tr.result  = vif.result;
-        tr.latency = (vif.done === 1'b1) ? cycles : -1;    // -1 = never finished
-        edges_since_done = 0;
+        if (tr.aborted) begin
+          // the DUT has just been reset: it must stay idle and never pulse done
+          repeat (QUIET_CYCLES) begin
+            @(posedge vif.clk);
+            if (vif.busy !== 1'b0 || vif.done !== 1'b0)
+              tr.quiet_errs++;
+          end
+          tr.result        = vif.result;
+          tr.latency       = -1;
+          edges_since_done = 1000;      // no done: the next op is not back-to-back
+        end
+        else begin
+          tr.result  = vif.result;
+          tr.latency = (vif.done === 1'b1) ? cycles : -1;  // -1 = never finished
+          edges_since_done = 0;
+        end
         if (verbose) tr.display("MON");
         mbx.put(tr);
       end
